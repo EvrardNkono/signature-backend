@@ -3,6 +3,10 @@ const WheelSettings = require('../models/WheelSettings');
 // ==================== GET ====================
 const getWheelSettings = async (req, res) => {
   try {
+    // Toujours l'état réel : jamais de cache navigateur / CDN
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.set('Pragma', 'no-cache');
+
     let settings = await WheelSettings.findOne();
 
     // Si aucun setting n'existe, créer les defaults
