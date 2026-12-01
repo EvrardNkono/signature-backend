@@ -4,7 +4,13 @@ const Category = require('../models/Category');
 // @route   POST /api/categories
 exports.createCategory = async (req, res) => {
   try {
-    const category = await Category.create(req.body);
+    const data = { ...req.body };
+    // Pas de rang fourni : on place la catégorie à la fin de son univers
+    if (data.order === undefined || data.order === null || data.order === '') {
+      const last = await Category.findOne({ univers: data.univers, order: { $ne: null } }).sort({ order: -1 });
+      data.order = (last?.order || 0) + 1;
+    }
+    const category = await Category.create(data);
     res.status(201).json({ success: true, data: category });
   } catch (error) {
     res.status(400).json({ success: false, error: error.message });
@@ -16,7 +22,7 @@ exports.createCategory = async (req, res) => {
 exports.getAllCategories = async (req, res) => {
   try {
     // On trie pour que l'admin voit les groupes (Table puis Cave)
-    const categories = await Category.find().sort({ univers: 1, name: 1 });
+    const categories = await Category.find().sort({ univers: 1, order: 1, name: 1 });
     res.status(200).json({ success: true, count: categories.length, data: categories });
   } catch (error) {
     res.status(500).json({ success: false, error: "Erreur serveur" });
@@ -54,7 +60,7 @@ exports.getCategoriesByUnivers = async (req, res) => {
     const categories = await Category.find({ 
       univers: req.params.type,
       active: true 
-    }).sort({ name: 1 });
+    }).sort({ order: 1, name: 1 });
     
     res.status(200).json({ success: true, data: categories });
   } catch (error) {
