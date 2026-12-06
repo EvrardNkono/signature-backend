@@ -1,6 +1,7 @@
 // controllers/paymentController.js
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 const { Order } = require('../routes/orderRoutes');
+const { depositCents, stripeLinesFromOrder } = require('../services/pricing');
 
 // ✅ Au lieu de import, utilise require (CommonJS) ou supprime-le
 // const fetch = require('node-fetch'); ← SUPPRIME complètement
@@ -10,37 +11,41 @@ const { Order } = require('../routes/orderRoutes');
 // ==================== CREATE CHECKOUT SESSION ====================
 exports.createCheckoutSession = async (req, res) => {
     try {
-        const { items, orderId } = req.body;
+        // 🔒 SÉCURITÉ PRIX : on ne lit RIEN du corps de la requête sauf l'orderId.
+        // Les montants viennent de la commande enregistrée (recalculée depuis la BDD).
+        const { orderId } = req.body;
+        if (!orderId || !/^[a-f\d]{24}$/i.test(String(orderId))) {
+            return res.status(400).json({ message: "Commande invalide" });
+        }
+
+        const order = await Order.findById(orderId);
+        if (!order) return res.status(404).json({ message: "Commande introuvable" });
+        if (order.status !== 'pending_payment' || order.details?.paymentStatus !== 'pending_stripe') {
+            return res.status(409).json({ message: "Cette commande n'est pas en attente de paiement" });
+        }
 
         const frontendUrl = process.env.NODE_ENV === 'production'
             ? process.env.FRONTEND_URL || "https://restaurantsignature.fr"
             : "http://localhost:5173";
 
-        const line_items = items.map(item => {
-            const priceData = {
+        const line_items = stripeLinesFromOrder(order).map(l => ({
+            price_data: {
                 currency: 'eur',
-                unit_amount: Math.round(item.price * 100),
-                product_data: { 
-                    name: item.name,
+                unit_amount: l.cents,
+                product_data: {
+                    name: l.name,
+                    ...(l.description ? { description: l.description } : {}),
                 },
-            };
-
-            if (item.chosenAccompaniment && item.chosenAccompaniment !== "Aucun") {
-                priceData.product_data.description = `Acc: ${item.chosenAccompaniment}`;
-            }
-
-            return {
-                price_data: priceData,
-                quantity: item.quantity,
-            };
-        });
+            },
+            quantity: 1,
+        }));
 
         const session = await stripe.checkout.sessions.create({
             payment_method_types: ['card'],
             line_items,
             mode: 'payment',
-            metadata: { orderId: orderId },
-            success_url: `${frontendUrl}/order-success?session_id={CHECKOUT_SESSION_ID}&orderId=${orderId}`,
+            metadata: { orderId: String(order._id), expectedCents: String(depositCents(order)) },
+            success_url: `${frontendUrl}/order-success?session_id={CHECKOUT_SESSION_ID}&orderId=${order._id}`,
             cancel_url: `${frontendUrl}/panier?canceled=true`,
         });
 
@@ -48,8 +53,7 @@ exports.createCheckoutSession = async (req, res) => {
     } catch (error) {
         console.error("Stripe Error:", error);
         res.status(500).json({ 
-            message: "Erreur lors de la création de la session de paiement",
-            error: error.message 
+            message: "Erreur lors de la création de la session de paiement"
         });
     }
 };
@@ -78,7 +82,16 @@ exports.handleWebhook = async (req, res) => {
         const orderId = session.metadata.orderId;
         
         console.log(`✅ Paiement réussi pour la commande ${orderId}`);
-        
+
+        // 🔒 Dernier garde-fou : le montant réellement encaissé doit égaler celui attendu.
+        const existing = await Order.findById(orderId);
+        if (!existing) return res.json({ received: true });
+        if (session.amount_total !== depositCents(existing)) {
+            console.error(`🚨 Montant Stripe (${session.amount_total}) ≠ attendu (${depositCents(existing)}) pour ${orderId} — commande NON validée`);
+            await Order.findByIdAndUpdate(orderId, { "details.paymentStatus": "pending_stripe", status: "pending_payment" });
+            return res.json({ received: true });
+        }
+
         try {
             const order = await Order.findByIdAndUpdate(orderId, { 
                 status: "pending",

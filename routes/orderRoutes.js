@@ -3,6 +3,7 @@
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
+const { priceItems, depositCents, PricingError } = require('../services/pricing');
 
 // Définition du modèle directement ici
 const OrderSchema = new mongoose.Schema({
@@ -51,7 +52,38 @@ router.post('/', async (req, res) => {
       console.log(`📱 Commande avec token FCM pour client ${req.body.clientId.substring(0, 8)}...`);
     }
 
-    const newOrder = new Order(req.body);
+    // 🔒 SÉCURITÉ PRIX : on ignore tout montant venant du navigateur.
+    // Les prix, le total et l'acompte sont recalculés depuis la base de données.
+    const body = req.body;
+    const { items, totalCents } = await priceItems(body.items);
+    const total = totalCents / 100;
+
+    const details = { ...(body.details || {}) };
+    const allowedPayment = ['pending_stripe', 'pending_at_counter', 'open_tab'];
+    if (!allowedPayment.includes(details.paymentStatus)) details.paymentStatus = 'pending_at_counter';
+    // Un client ne peut jamais se déclarer "payé" lui-même (seul le webhook Stripe le fait)
+    const needsStripe = details.paymentStatus === 'pending_stripe';
+    const deliveryFee = Math.min(Math.max(Number(details.deliveryFee) || 0, 0), 50);
+    details.deliveryFee = deliveryFee;
+
+    let amountPaid;
+    if (needsStripe) {
+      amountPaid = depositCents({ mode: body.mode, total }) / 100 + (body.mode === 'delivery' ? deliveryFee : 0);
+    } else {
+      amountPaid = Math.min(Math.max(Number(body.amountPaid) || 0, 0), total + deliveryFee);
+    }
+
+    const newOrder = new Order({
+      clientId: body.clientId,
+      fcmToken: body.fcmToken || null,
+      customer: body.customer,
+      items,
+      total,
+      amountPaid,
+      mode: body.mode,
+      details,
+      status: needsStripe ? 'pending_payment' : 'pending',
+    });
     await newOrder.save();
     
     res.status(201).json({ 
@@ -61,6 +93,9 @@ router.post('/', async (req, res) => {
       data: newOrder
     });
   } catch (err) {
+    if (err instanceof PricingError) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
     console.error('❌ Erreur création commande:', err);
     res.status(400).json({ success: false, message: err.message });
   }
